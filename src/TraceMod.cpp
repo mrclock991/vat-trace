@@ -31,7 +31,7 @@ constexpr std::string_view kGetIconSignature =
     "FF C3 04 D1 FD 7B 0D A9 FC 73 00 F9 FA 67 0F A9 "
     "F8 5F 10 A9 F6 57 11 A9 F4 4F 12 A9 FD 43 03 91 "
     "57 D0 3B D5 F3 03 00 AA F4 03 01 2A";
-constexpr size_t kInfoBytesToCapture = 0x24;
+constexpr size_t kInfoBytesToCapture = 0x38;
 constexpr size_t kMaxOrdinaryUniqueSamples = 512;
 
 using GetIconFn = const void* (*)(const void* resolvedInfo, bool flag);
