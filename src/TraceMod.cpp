@@ -216,10 +216,18 @@ void logIconInfo(const void* info, bool flag, uintptr_t caller) {
     const uint32_t word18 = loadUnaligned<uint32_t>(raw.data() + 0x18);
     const uint32_t kind1c = loadUnaligned<uint32_t>(raw.data() + 0x1c);
     const uint32_t word20 = loadUnaligned<uint32_t>(raw.data() + 0x20);
+    const uint32_t word24 = loadUnaligned<uint32_t>(raw.data() + 0x24);
+    const uint32_t word28 = loadUnaligned<uint32_t>(raw.data() + 0x28);
+    const uint32_t word2c = loadUnaligned<uint32_t>(raw.data() + 0x2c);
+    const uint32_t word30 = loadUnaligned<uint32_t>(raw.data() + 0x30);
+    const uint32_t word34 = loadUnaligned<uint32_t>(raw.data() + 0x34);
+    const uint64_t callCount = gTotalCalls.load(std::memory_order_relaxed);
     gLogger->info(
-        "getIcon sample #{} caller_rva=0x{:x} flag={} name='{}' "
-        "word18=0x{:08x} kind1c={} word20=0x{:08x} raw={}",
-        uniqueCount, callerRva, flag, name, word18, kind1c, word20,
+        "getIcon sample #{} calls={} caller_rva=0x{:x} flag={} name='{}' "
+        "word18=0x{:08x} kind1c={} field20=0x{:08x} "
+        "tail24=[{:08x},{:08x},{:08x},{:08x},{:08x}] raw={}",
+        uniqueCount, callCount, callerRva, flag, name, word18, kind1c, word20,
+        word24, word28, word2c, word30, word34,
         hexBytes(raw.data(), raw.size()));
 }
 
