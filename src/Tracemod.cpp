@@ -12,6 +12,7 @@
 #include <elf.h>
 #include <iomanip>
 #include <link.h>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -34,16 +35,45 @@ constexpr std::string_view kGetIconSignature =
 // The verified target function reads this structure through offset +0x34.
 // Capture the complete 0x38-byte range, not only the first 0x24 bytes.
 constexpr size_t kInfoBytesToCapture = 0x38;
+constexpr uintptr_t kExpectedIconInfoBuilderRva = 0x0aee415c;
+constexpr std::string_view kIconInfoBuilderSignature =
+    "FF 83 01 D1 FD 7B 04 A9 F4 4F 05 A9 FD 03 01 91 "
+    "54 D0 3B D5 F3 03 02 2A 88 16 40 F9 A8 83 1F F8 "
+    "E8 03 00 91 F9 AB 44 95 E0 03 00 91 E1 03 13 2A";
+constexpr size_t kMaxResolverContextSamples = 256;
 constexpr size_t kMaxOrdinaryUniqueSamples = 512;
 
 using GetIconFn = const void* (*)(const void* resolvedInfo, bool flag);
+using IconInfoBuilderFn = const void* (*)(const void* source, uint32_t index, uint32_t flags);
 GetIconFn gOriginalGetIcon = nullptr;
+IconInfoBuilderFn gOriginalIconInfoBuilder = nullptr;
 uintptr_t gMinecraftBase = 0;
 pl::log::Logger* gLogger = nullptr;
 std::atomic<uint64_t> gTotalCalls{0};
 std::atomic<uint64_t> gUniqueSamples{0};
+std::atomic<uint64_t> gResolverCalls{0};
+std::atomic<uint64_t> gResolverContextSamples{0};
 std::mutex gSamplesMutex;
 std::unordered_set<uint64_t> gSampleHashes;
+
+struct ResolverContext {
+    bool active{false};
+    uintptr_t sourceAddress{0};
+    uintptr_t adapterAddress{0};
+    uintptr_t itemObjectAddress{0};
+    uintptr_t vtableAddress{0};
+    uintptr_t virtualMethodAddress{0};
+    uintptr_t virtualMethodRva{0};
+    uint32_t index{0};
+    uint32_t flags{0};
+    std::array<uint8_t, 0x40> sourceBytes{};
+    std::array<uint8_t, 0x30> adapterBytes{};
+    std::array<uint8_t, 0x40> itemObjectBytes{};
+    size_t sourceBytesRead{0};
+    size_t adapterBytesRead{0};
+    size_t itemObjectBytesRead{0};
+};
+thread_local ResolverContext gCurrentResolverContext{};
 
 struct LoadedGameInfo {
     uintptr_t base{0};
@@ -163,17 +193,122 @@ std::string decodeFirstString(const uint8_t* raw) {
     return std::string(copy.data(), static_cast<size_t>(length));
 }
 
-uint64_t sampleHash(const uint8_t* bytes, size_t length, bool flag,
-                    uintptr_t callerRva) {
+size_t safeReadMemory(uintptr_t address, uint8_t* destination, size_t length) {
+    if (address == 0 || destination == nullptr || length == 0) return 0;
+    iovec local{destination, length};
+    iovec remote{reinterpret_cast<void*>(address), length};
+    const ssize_t copied = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    return copied > 0 ? static_cast<size_t>(copied) : 0;
+}
+
+template <typename T>
+bool safeReadValue(uintptr_t address, T& value) {
+    value = T{};
+    return safeReadMemory(address, reinterpret_cast<uint8_t*>(&value), sizeof(T)) == sizeof(T);
+}
+
+ResolverContext captureResolverContext(const void* source, uint32_t index, uint32_t flags) {
+    ResolverContext context{};
+    context.active = source != nullptr;
+    context.sourceAddress = reinterpret_cast<uintptr_t>(source);
+    context.index = index;
+    context.flags = flags;
+    if (!context.active) return context;
+
+    context.sourceBytesRead = safeReadMemory(
+        context.sourceAddress, context.sourceBytes.data(), context.sourceBytes.size());
+
+    uintptr_t adapterAddress = 0;
+    if (context.sourceAddress <= std::numeric_limits<uintptr_t>::max() - 8U &&
+        safeReadValue(context.sourceAddress + 8U, adapterAddress)) {
+        context.adapterAddress = adapterAddress;
+    }
+    if (context.adapterAddress == 0) return context;
+
+    context.adapterBytesRead = safeReadMemory(
+        context.adapterAddress, context.adapterBytes.data(), context.adapterBytes.size());
+
+    uintptr_t itemObjectAddress = 0;
+    if (safeReadValue(context.adapterAddress, itemObjectAddress)) {
+        context.itemObjectAddress = itemObjectAddress;
+    }
+    if (context.itemObjectAddress == 0) return context;
+
+    context.itemObjectBytesRead = safeReadMemory(
+        context.itemObjectAddress, context.itemObjectBytes.data(), context.itemObjectBytes.size());
+
+    if (!safeReadValue(context.itemObjectAddress, context.vtableAddress) ||
+        context.vtableAddress == 0 ||
+        context.vtableAddress > std::numeric_limits<uintptr_t>::max() - 0x3a8U) {
+        return context;
+    }
+
+    safeReadValue(context.vtableAddress + 0x3a8U, context.virtualMethodAddress);
+    if (context.virtualMethodAddress >= gMinecraftBase) {
+        context.virtualMethodRva = context.virtualMethodAddress - gMinecraftBase;
+    }
+    return context;
+}
+
+class ResolverContextScope {
+public:
+    explicit ResolverContextScope(const ResolverContext& next)
+        : mPrevious(gCurrentResolverContext) {
+        gCurrentResolverContext = next;
+    }
+    ~ResolverContextScope() {
+        gCurrentResolverContext = mPrevious;
+    }
+private:
+    ResolverContext mPrevious;
+};
+
+uint64_t sampleHash(std::string_view name, const uint8_t* bytes, size_t length,
+                    bool flag, uintptr_t callerRva, const ResolverContext& context) {
     uint64_t hash = 1469598103934665603ULL;
     auto add = [&hash](uint8_t byte) {
         hash ^= byte;
         hash *= 1099511628211ULL;
     };
-    for (size_t i = 0; i < length; ++i) add(bytes[i]);
+    auto addU64 = [&add](uint64_t value) {
+        for (size_t i = 0; i < sizeof(value); ++i) {
+            add(static_cast<uint8_t>((value >> (i * 8U)) & 0xffU));
+        }
+    };
+    for (unsigned char c : name) add(c);
+    add(0xffU);
+
+    // The first 0x18 bytes are a libc++ std::string object. Hashing that object
+    // directly includes its heap pointer for long strings and falsely makes each
+    // allocation look like a new icon sample. Hash the decoded text instead.
+    for (size_t i = 0x18; i < length; ++i) add(bytes[i]);
     add(flag ? 1U : 0U);
-    for (size_t i = 0; i < sizeof(callerRva); ++i) {
-        add(static_cast<uint8_t>((callerRva >> (i * 8U)) & 0xffU));
+    addU64(callerRva);
+    add(context.active ? 1U : 0U);
+    if (context.active) {
+        addU64(context.index);
+        addU64(context.flags);
+        addU64(context.virtualMethodRva);
+
+        auto addNormalizedSnapshot = [&add](const uint8_t* snapshot, size_t snapshotLength) {
+            size_t offset = 0;
+            for (; offset + sizeof(uint64_t) <= snapshotLength; offset += sizeof(uint64_t)) {
+                const uint64_t word = loadUnaligned<uint64_t>(snapshot + offset);
+                const bool pointerLike =
+                    word >= 0x100000000ULL && word <= 0x0000ffffffffffffULL;
+                if (pointerLike) {
+                    add(0xfeU);
+                } else {
+                    for (size_t j = 0; j < sizeof(word); ++j) {
+                        add(static_cast<uint8_t>((word >> (j * 8U)) & 0xffU));
+                    }
+                }
+            }
+            for (; offset < snapshotLength; ++offset) add(snapshot[offset]);
+        };
+        addNormalizedSnapshot(context.sourceBytes.data(), context.sourceBytesRead);
+        addNormalizedSnapshot(context.adapterBytes.data(), context.adapterBytesRead);
+        addNormalizedSnapshot(context.itemObjectBytes.data(), context.itemObjectBytesRead);
     }
     return hash;
 }
@@ -192,6 +327,24 @@ bool looksArmorOrTrimRelated(std::string_view text) {
            lower.find("armour") != std::string::npos;
 }
 
+void logResolverContext(const ResolverContext& context, uint64_t iconSample) {
+    if (!gLogger || !context.active) return;
+    const uint64_t contextSample = gResolverContextSamples.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (contextSample > kMaxResolverContextSamples) return;
+
+    gLogger->info(
+        "resolver context #{} for getIcon_sample={} source=0x{:x} index={} flags=0x{:08x} "
+        "adapter=0x{:x} item_object=0x{:x} vtable=0x{:x} virtual_method=0x{:x} "
+        "virtual_method_rva=0x{:x} source_read={} source_raw={} adapter_read={} adapter_raw={} "
+        "object_read={} object_raw={}",
+        contextSample, iconSample, context.sourceAddress, context.index, context.flags,
+        context.adapterAddress, context.itemObjectAddress, context.vtableAddress,
+        context.virtualMethodAddress, context.virtualMethodRva,
+        context.sourceBytesRead, hexBytes(context.sourceBytes.data(), context.sourceBytesRead),
+        context.adapterBytesRead, hexBytes(context.adapterBytes.data(), context.adapterBytesRead),
+        context.itemObjectBytesRead, hexBytes(context.itemObjectBytes.data(), context.itemObjectBytesRead));
+}
+
 void logIconInfo(const void* info, bool flag, uintptr_t caller) {
     if (!gLogger || !info) return;
 
@@ -200,7 +353,8 @@ void logIconInfo(const void* info, bool flag, uintptr_t caller) {
     const std::string name = decodeFirstString(raw.data());
     const uintptr_t callerRva =
         caller >= gMinecraftBase ? caller - gMinecraftBase : 0;
-    const uint64_t hash = sampleHash(raw.data(), raw.size(), flag, callerRva);
+    const ResolverContext context = gCurrentResolverContext;
+    const uint64_t hash = sampleHash(name, raw.data(), raw.size(), flag, callerRva, context);
 
     bool isNew = false;
     uint64_t uniqueCount = 0;
@@ -231,6 +385,9 @@ void logIconInfo(const void* info, bool flag, uintptr_t caller) {
         uniqueCount, callCount, callerRva, flag, name, word18, kind1c, word20,
         word24, word28, word2c, word30, word34,
         hexBytes(raw.data(), raw.size()));
+    if (interesting && context.active) {
+        logResolverContext(context, uniqueCount);
+    }
 }
 
 __attribute__((noinline))
@@ -244,6 +401,18 @@ const void* getIconDetour(const void* resolvedInfo, bool flag) {
     return original ? original(resolvedInfo, flag) : nullptr;
 }
 
+__attribute__((noinline))
+const void* iconInfoBuilderDetour(const void* source, uint32_t index, uint32_t flags) {
+    gResolverCalls.fetch_add(1, std::memory_order_relaxed);
+    const ResolverContext context = captureResolverContext(source, index, flags);
+    ResolverContextScope contextScope(context);
+
+    // This wrapper builds ResolvedItemIconInfo and then calls getIcon. The nested
+    // getIcon detour can correlate its resolved name with these inputs.
+    const IconInfoBuilderFn original = gOriginalIconInfoBuilder;
+    return original ? original(source, index, flags) : nullptr;
+}
+
 } // namespace
 
 TraceMod::TraceMod() : mSelf(*pl::mod::NativeMod::current()) {}
@@ -255,6 +424,7 @@ TraceMod& TraceMod::instance() {
 
 bool TraceMod::load() {
     mSelf.getLogger().info("Loaded diagnostic-only mod; no icons or gameplay will be modified.");
+    mSelf.getLogger().info("This version traces the icon-info builder before ItemIconManager::getIcon.");
     mSelf.getLogger().info("Expected Bedrock Build ID: {}", kExpectedBuildId);
     return true;
 }
@@ -263,7 +433,7 @@ bool TraceMod::enable() {
     LoadedGameInfo game{};
     dl_iterate_phdr(findMinecraftLibrary, &game);
     if (!game.found) {
-        mSelf.getLogger().error("Could not find loaded libminecraftpe.so; hook not installed.");
+        mSelf.getLogger().error("Could not find loaded libminecraftpe.so; hooks not installed.");
         return true;
     }
 
@@ -276,63 +446,117 @@ bool TraceMod::enable() {
         return true;
     }
 
-    const uintptr_t target = pl::memory::resolveSignature(
+    const uintptr_t iconTarget = pl::memory::resolveSignature(
         kGetIconSignature, "libminecraftpe.so");
-    if (target == 0) {
-        mSelf.getLogger().error("getIcon entry signature did not resolve; refusing to hook.");
+    if (iconTarget == 0 || iconTarget < game.base ||
+        iconTarget - game.base != kExpectedGetIconRva) {
+        mSelf.getLogger().error(
+            "getIcon signature did not resolve at expected RVA 0x{:x}; refusing to hook.",
+            kExpectedGetIconRva);
         return true;
     }
-    if (target < game.base || target - game.base != kExpectedGetIconRva) {
+
+    const uintptr_t builderTarget = pl::memory::resolveSignature(
+        kIconInfoBuilderSignature, "libminecraftpe.so");
+    if (builderTarget == 0 || builderTarget < game.base ||
+        builderTarget - game.base != kExpectedIconInfoBuilderRva) {
         mSelf.getLogger().error(
-            "Signature resolved at unexpected RVA 0x{:x}; expected 0x{:x}. Refusing to hook.",
-            target >= game.base ? target - game.base : 0, kExpectedGetIconRva);
+            "Icon-info builder signature did not resolve at expected RVA 0x{:x}; refusing to hook.",
+            kExpectedIconInfoBuilderRva);
         return true;
     }
 
     gMinecraftBase = game.base;
     gLogger = &mSelf.getLogger();
-    void* original = nullptr;
-    const int hookResult = pl::memory::hook(
-        reinterpret_cast<void*>(target),
+
+    void* originalIcon = nullptr;
+    const int iconHookResult = pl::memory::hook(
+        reinterpret_cast<void*>(iconTarget),
         reinterpret_cast<void*>(&getIconDetour),
-        &original,
+        &originalIcon,
         pl::memory::HookPriority::Normal);
-    if (hookResult != 0 || original == nullptr) {
-        if (hookResult == 0) {
-            pl::memory::unhook(reinterpret_cast<void*>(target),
+    if (iconHookResult != 0 || originalIcon == nullptr) {
+        if (iconHookResult == 0) {
+            pl::memory::unhook(reinterpret_cast<void*>(iconTarget),
                                reinterpret_cast<void*>(&getIconDetour));
         }
-        gLogger->error("Preloader hook installation failed (result={}, original={}).",
-                       hookResult, original != nullptr);
+        gLogger->error("ItemIconManager::getIcon hook failed (result={}, original={}).",
+                       iconHookResult, originalIcon != nullptr);
         gLogger = nullptr;
+        gMinecraftBase = 0;
+        return true;
+    }
+    gOriginalGetIcon = reinterpret_cast<GetIconFn>(originalIcon);
+    mHookInstalled = true;
+
+    void* originalBuilder = nullptr;
+    const int builderHookResult = pl::memory::hook(
+        reinterpret_cast<void*>(builderTarget),
+        reinterpret_cast<void*>(&iconInfoBuilderDetour),
+        &originalBuilder,
+        pl::memory::HookPriority::Normal);
+    if (builderHookResult != 0 || originalBuilder == nullptr) {
+        if (builderHookResult == 0) {
+            pl::memory::unhook(reinterpret_cast<void*>(builderTarget),
+                               reinterpret_cast<void*>(&iconInfoBuilderDetour));
+        }
+        const bool iconRollback = pl::memory::unhook(
+            reinterpret_cast<void*>(iconTarget),
+            reinterpret_cast<void*>(&getIconDetour));
+        if (iconRollback) {
+            mHookInstalled = false;
+            gOriginalGetIcon = nullptr;
+            gLogger = nullptr;
+            gMinecraftBase = 0;
+        }
+        mSelf.getLogger().error(
+            "Icon-info builder hook failed (result={}, original={}); getIcon rollback={}.",
+            builderHookResult, originalBuilder != nullptr, iconRollback);
         return true;
     }
 
-    gOriginalGetIcon = reinterpret_cast<GetIconFn>(original);
-    mHookInstalled = true;
+    gOriginalIconInfoBuilder = reinterpret_cast<IconInfoBuilderFn>(originalBuilder);
+    mBuilderHookInstalled = true;
     gLogger->info(
-        "Diagnostic hook installed at RVA 0x{:x}. Calls are forwarded unchanged. "
-        "Open inventory and inspect armor icons to collect samples.",
-        kExpectedGetIconRva);
+        "Both diagnostic hooks installed: icon-info builder RVA 0x{:x}, getIcon RVA 0x{:x}. "
+        "Both forward all arguments and results unchanged.",
+        kExpectedIconInfoBuilderRva, kExpectedGetIconRva);
     return true;
 }
 
 bool TraceMod::disable() {
+    if (mBuilderHookInstalled) {
+        const uintptr_t target = gMinecraftBase + kExpectedIconInfoBuilderRva;
+        const bool removed = pl::memory::unhook(
+            reinterpret_cast<void*>(target),
+            reinterpret_cast<void*>(&iconInfoBuilderDetour));
+        mSelf.getLogger().info("Icon-info builder hook removed={}", removed);
+        if (!removed) {
+            mSelf.getLogger().error(
+                "Could not remove icon-info builder hook; forwarding state remains active for safety.");
+            return false;
+        }
+        mBuilderHookInstalled = false;
+    }
+
     if (mHookInstalled) {
         const uintptr_t target = gMinecraftBase + kExpectedGetIconRva;
         const bool removed = pl::memory::unhook(
             reinterpret_cast<void*>(target),
             reinterpret_cast<void*>(&getIconDetour));
         mSelf.getLogger().info(
-            "Diagnostic hook removed={} calls={} unique_samples={}",
-            removed, gTotalCalls.load(), gUniqueSamples.load());
+            "getIcon hook removed={} calls={} resolver_calls={} unique_samples={} resolver_contexts={}",
+            removed, gTotalCalls.load(), gResolverCalls.load(),
+            gUniqueSamples.load(), gResolverContextSamples.load());
         if (!removed) {
             mSelf.getLogger().error(
-                "Could not remove diagnostic hook; leaving forwarding state intact for safety.");
+                "Could not remove getIcon hook; forwarding state remains active for safety.");
             return false;
         }
         mHookInstalled = false;
     }
+
+    gOriginalIconInfoBuilder = nullptr;
     gOriginalGetIcon = nullptr;
     gLogger = nullptr;
     gMinecraftBase = 0;
@@ -340,7 +564,7 @@ bool TraceMod::disable() {
 }
 
 bool TraceMod::unload() {
-    if (mHookInstalled && !disable()) {
+    if ((mHookInstalled || mBuilderHookInstalled) && !disable()) {
         return false;
     }
     return true;
