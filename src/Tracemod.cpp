@@ -40,19 +40,38 @@ constexpr std::string_view kIconInfoBuilderSignature =
     "FF 83 01 D1 FD 7B 04 A9 F4 4F 05 A9 FD 03 01 91 "
     "54 D0 3B D5 F3 03 02 2A 88 16 40 F9 A8 83 1F F8 "
     "E8 03 00 91 F9 AB 44 95 E0 03 00 91 E1 03 13 2A";
+// Item-icon virtual resolver: verified unique 40-byte signature in the exact target binary.
+constexpr uintptr_t kExpectedVirtualResolverRva = 0x1006aa2c;
+constexpr std::string_view kVirtualResolverSignature =
+    "FF 83 04 D1 FD 7B 0C A9 FC 6B 00 F9 FA 67 0E A9 "
+    "F8 5F 0F A9 F6 57 10 A9 F4 4F 11 A9 FD 03 03 91 "
+    "5A D0 3B D5 F3 03 08 AA";
 constexpr size_t kMaxResolverContextSamples = 256;
 constexpr size_t kMaxOrdinaryUniqueSamples = 512;
 
 using GetIconFn = const void* (*)(const void* resolvedInfo, bool flag);
 using IconInfoBuilderFn = const void* (*)(const void* source, uint32_t index, uint32_t flags);
+// AArch64 returns this 0x38-byte non-trivial object indirectly through x8.
+// The target method constructs its first field as libc++ std::string.
+struct ResolvedItemIconInfo {
+    std::string name;
+    std::array<uint8_t, 0x20> tail{};
+};
+static_assert(sizeof(ResolvedItemIconInfo) == 0x38);
+using VirtualResolverFn = ResolvedItemIconInfo (*)(
+    const void* self, const void* source, uint32_t index, uint32_t flags);
 GetIconFn gOriginalGetIcon = nullptr;
 IconInfoBuilderFn gOriginalIconInfoBuilder = nullptr;
+VirtualResolverFn gOriginalVirtualResolver = nullptr;
 uintptr_t gMinecraftBase = 0;
 pl::log::Logger* gLogger = nullptr;
 std::atomic<uint64_t> gTotalCalls{0};
 std::atomic<uint64_t> gUniqueSamples{0};
 std::atomic<uint64_t> gResolverCalls{0};
 std::atomic<uint64_t> gResolverContextSamples{0};
+std::atomic<uint64_t> gVirtualResolverCalls{0};
+std::atomic<uint64_t> gVirtualResolverSamples{0};
+constexpr uint64_t kMaxVirtualResolverSamples = 256;
 std::mutex gSamplesMutex;
 std::unordered_set<uint64_t> gSampleHashes;
 
@@ -413,6 +432,31 @@ const void* iconInfoBuilderDetour(const void* source, uint32_t index, uint32_t f
     return original ? original(source, index, flags) : nullptr;
 }
 
+__attribute__((noinline))
+ResolvedItemIconInfo virtualResolverDetour(
+    const void* self, const void* source, uint32_t index, uint32_t flags) {
+    gVirtualResolverCalls.fetch_add(1, std::memory_order_relaxed);
+    const VirtualResolverFn original = gOriginalVirtualResolver;
+    if (!original) return {};
+
+    // Forward all four arguments unchanged, then inspect the returned icon-info.
+    ResolvedItemIconInfo result = original(self, source, index, flags);
+    if (gLogger && looksArmorOrTrimRelated(result.name)) {
+        const uint64_t sample = gVirtualResolverSamples.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (sample <= kMaxVirtualResolverSamples) {
+            std::array<uint8_t, 0x38> raw{};
+            std::memcpy(raw.data(), &result, raw.size());
+            gLogger->info(
+                "virtual resolver #{} calls={} self=0x{:x} source=0x{:x} index={} flags=0x{:08x} "
+                "result_name='{}' result_raw={}",
+                sample, gVirtualResolverCalls.load(std::memory_order_relaxed),
+                reinterpret_cast<uintptr_t>(self), reinterpret_cast<uintptr_t>(source),
+                index, flags, result.name, hexBytes(raw.data(), raw.size()));
+        }
+    }
+    return result;
+}
+
 } // namespace
 
 TraceMod::TraceMod() : mSelf(*pl::mod::NativeMod::current()) {}
@@ -424,7 +468,7 @@ TraceMod& TraceMod::instance() {
 
 bool TraceMod::load() {
     mSelf.getLogger().info("Loaded diagnostic-only mod; no icons or gameplay will be modified.");
-    mSelf.getLogger().info("This version traces the icon-info builder before ItemIconManager::getIcon.");
+    mSelf.getLogger().info("This version traces the virtual item-icon resolver and icon-info builder before ItemIconManager::getIcon.");
     mSelf.getLogger().info("Expected Bedrock Build ID: {}", kExpectedBuildId);
     return true;
 }
@@ -463,6 +507,16 @@ bool TraceMod::enable() {
         mSelf.getLogger().error(
             "Icon-info builder signature did not resolve at expected RVA 0x{:x}; refusing to hook.",
             kExpectedIconInfoBuilderRva);
+        return true;
+    }
+
+    const uintptr_t virtualResolverTarget = pl::memory::resolveSignature(
+        kVirtualResolverSignature, "libminecraftpe.so");
+    if (virtualResolverTarget == 0 || virtualResolverTarget < game.base ||
+        virtualResolverTarget - game.base != kExpectedVirtualResolverRva) {
+        mSelf.getLogger().error(
+            "Virtual icon resolver signature did not resolve at expected RVA 0x{:x}; refusing to hook.",
+            kExpectedVirtualResolverRva);
         return true;
     }
 
@@ -517,14 +571,60 @@ bool TraceMod::enable() {
 
     gOriginalIconInfoBuilder = reinterpret_cast<IconInfoBuilderFn>(originalBuilder);
     mBuilderHookInstalled = true;
+
+    void* originalVirtualResolver = nullptr;
+    const int virtualResolverHookResult = pl::memory::hook(
+        reinterpret_cast<void*>(virtualResolverTarget),
+        reinterpret_cast<void*>(&virtualResolverDetour),
+        &originalVirtualResolver,
+        pl::memory::HookPriority::Normal);
+    if (virtualResolverHookResult != 0 || originalVirtualResolver == nullptr) {
+        if (virtualResolverHookResult == 0) {
+            pl::memory::unhook(reinterpret_cast<void*>(virtualResolverTarget),
+                               reinterpret_cast<void*>(&virtualResolverDetour));
+        }
+        const bool builderRollback = pl::memory::unhook(
+            reinterpret_cast<void*>(builderTarget), reinterpret_cast<void*>(&iconInfoBuilderDetour));
+        const bool iconRollback = pl::memory::unhook(
+            reinterpret_cast<void*>(iconTarget), reinterpret_cast<void*>(&getIconDetour));
+        mBuilderHookInstalled = !builderRollback;
+        mHookInstalled = !iconRollback;
+        if (builderRollback) gOriginalIconInfoBuilder = nullptr;
+        if (iconRollback) gOriginalGetIcon = nullptr;
+        mSelf.getLogger().error(
+            "Virtual icon resolver hook failed (result={}, original={}); builder rollback={}, getIcon rollback={}",
+            virtualResolverHookResult, originalVirtualResolver != nullptr, builderRollback, iconRollback);
+        if (builderRollback && iconRollback) {
+            gLogger = nullptr;
+            gMinecraftBase = 0;
+        }
+        return true;
+    }
+
+    gOriginalVirtualResolver = reinterpret_cast<VirtualResolverFn>(originalVirtualResolver);
+    mVirtualResolverHookInstalled = true;
     gLogger->info(
-        "Both diagnostic hooks installed: icon-info builder RVA 0x{:x}, getIcon RVA 0x{:x}. "
-        "Both forward all arguments and results unchanged.",
-        kExpectedIconInfoBuilderRva, kExpectedGetIconRva);
+        "Three diagnostic hooks installed: virtual resolver RVA 0x{:x}, icon-info builder RVA 0x{:x}, getIcon RVA 0x{:x}. "
+        "All forward their original arguments and results unchanged.",
+        kExpectedVirtualResolverRva, kExpectedIconInfoBuilderRva, kExpectedGetIconRva);
     return true;
 }
 
 bool TraceMod::disable() {
+    if (mVirtualResolverHookInstalled) {
+        const uintptr_t target = gMinecraftBase + kExpectedVirtualResolverRva;
+        const bool removed = pl::memory::unhook(
+            reinterpret_cast<void*>(target),
+            reinterpret_cast<void*>(&virtualResolverDetour));
+        mSelf.getLogger().info("Virtual icon resolver hook removed={} calls={} samples={}",
+                               removed, gVirtualResolverCalls.load(), gVirtualResolverSamples.load());
+        if (!removed) {
+            mSelf.getLogger().error("Could not remove virtual resolver hook; forwarding state remains active for safety.");
+            return false;
+        }
+        mVirtualResolverHookInstalled = false;
+    }
+
     if (mBuilderHookInstalled) {
         const uintptr_t target = gMinecraftBase + kExpectedIconInfoBuilderRva;
         const bool removed = pl::memory::unhook(
@@ -556,6 +656,7 @@ bool TraceMod::disable() {
         mHookInstalled = false;
     }
 
+    gOriginalVirtualResolver = nullptr;
     gOriginalIconInfoBuilder = nullptr;
     gOriginalGetIcon = nullptr;
     gLogger = nullptr;
@@ -564,7 +665,7 @@ bool TraceMod::disable() {
 }
 
 bool TraceMod::unload() {
-    if ((mHookInstalled || mBuilderHookInstalled) && !disable()) {
+    if ((mHookInstalled || mBuilderHookInstalled || mVirtualResolverHookInstalled) && !disable()) {
         return false;
     }
     return true;
