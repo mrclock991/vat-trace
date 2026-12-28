@@ -18,6 +18,7 @@ private:
     pl::mod::NativeMod& mSelf;
     bool mHookInstalled{false};
     bool mBuilderHookInstalled{false};
+    bool mVirtualResolverHookInstalled{false};
 };
 
 } // namespace vat
