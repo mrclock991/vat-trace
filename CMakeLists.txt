@@ -25,7 +25,7 @@ FetchContent_MakeAvailable(preloader_android)
 set(MOD_ID "vat_icon_trace")
 set(MOD_NAME "Visual Armor Trims Pattern Probe")
 set(MOD_AUTHOR "Unofficial diagnostic build")
-set(MOD_VERSION "0.7.0")
+set(MOD_VERSION "0.8.0")
 set(MOD_LIBRARY_NAME "vat_icon_trace")
 set(MOD_MINECRAFT_VERSIONS "[\"1.26.71.*\"]")
 
